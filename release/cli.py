@@ -1,10 +1,13 @@
 import os
+import re
+import shlex
+import shutil
 from pathlib import Path
 
 import click
 from pydantic import ValidationError
 
-from .config import load_release_config, parse_initial_variables
+from .config import ReleaseConfig, load_release_config, parse_initial_variables
 from .steps import run_steps
 
 
@@ -49,12 +52,48 @@ def validate(ctx: click.Context):
         raise click.UsageError(f"Release file '{release_file}' does not exist")
     click.echo(f"Validating {release_file.resolve()}")
     try:
-        load_release_config(release_file)
+        config = load_release_config(release_file)
     except ValidationError as e:
         click.secho(e, fg="yellow")
         ctx.exit(1)
     else:
         click.echo("Configuration file seems valid!")
+        report_commands(config)
+
+
+def command_names(command: str) -> list[str]:
+    """Collect executable names from simple shell commands without evaluating them."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    names = []
+    expect_name = True
+    for token in lexer:
+        if token and not token.strip(";&|\n"):
+            expect_name = True
+        elif expect_name and not re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", token):
+            if not token or "$" in token or "`" in token:
+                raise ValueError("Dynamic command name")
+            names.append(token)
+            expect_name = False
+    return names
+
+
+def report_commands(config: ReleaseConfig) -> None:
+    tools: list[str] = []
+    for step in config.steps:
+        if not step.run or not step.run.command:
+            continue
+        try:
+            tools.extend(command_names(step.run.command))
+        except ValueError:
+            click.echo(f"{step.title}: unable to determine command")
+
+    if tools:
+        click.echo("Required commands:")
+        for name in dict.fromkeys(tools):
+            status = "found" if shutil.which(name) else "not found on PATH"
+            click.echo(f"  {name}: {status}")
 
 
 @main.command(context_settings={"help_option_names": ["-h", "--help"]})
